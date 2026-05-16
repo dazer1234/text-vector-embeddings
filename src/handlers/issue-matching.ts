@@ -29,6 +29,10 @@ type IssueNodeResponse = IssueGraphqlResponse | { node: null };
 type IssueCommentSummary = {
   id: number;
   body?: string | null;
+  user?: {
+    login?: string | null;
+    type?: string | null;
+  } | null;
 };
 
 const MATCHMAKING_COMMENT_START = ">The following contributors may be suitable for this task:";
@@ -62,13 +66,7 @@ export async function issueMatchingWithComment(context: Context<"issues.opened" 
 
   if (matchResultArray.size === 0) {
     if (existingComment) {
-      // If the comment already exists, delete it
-      await octokit.rest.issues.deleteComment({
-        owner: payload.repository.owner.login,
-        repo: payload.repository.name,
-        comment_id: existingComment.id,
-      });
-      await cleanupDuplicateMatchmakingComments(context);
+      await deleteMatchmakingComments(context);
     }
     logger.debug("No suitable contributors found");
     return;
@@ -101,7 +99,11 @@ export async function issueMatchingWithComment(context: Context<"issues.opened" 
 }
 
 function isMatchmakingComment(comment: IssueCommentSummary): boolean {
-  return !!comment.body?.includes(MATCHMAKING_COMMENT_MARKER);
+  return isBotComment(comment) && !!comment.body?.includes(MATCHMAKING_COMMENT_MARKER);
+}
+
+function isBotComment(comment: IssueCommentSummary): boolean {
+  return comment.user?.type === "Bot" || comment.user?.login?.endsWith("[bot]") === true;
 }
 
 async function cleanupDuplicateMatchmakingComments(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">) {
@@ -116,6 +118,26 @@ async function cleanupDuplicateMatchmakingComments(context: Context<"issues.open
 
   await Promise.all(
     duplicateComments.map((comment) =>
+      octokit.rest.issues.deleteComment({
+        owner: payload.repository.owner.login,
+        repo: payload.repository.name,
+        comment_id: comment.id,
+      })
+    )
+  );
+}
+
+async function deleteMatchmakingComments(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">) {
+  const { octokit, payload } = context;
+  const comments = (await octokit.paginate(octokit.rest.issues.listComments, {
+    owner: payload.repository.owner.login,
+    repo: payload.repository.name,
+    issue_number: payload.issue.number,
+  })) as IssueCommentSummary[];
+  const matchmakingComments = comments.filter(isMatchmakingComment);
+
+  await Promise.all(
+    matchmakingComments.map((comment) =>
       octokit.rest.issues.deleteComment({
         owner: payload.repository.owner.login,
         repo: payload.repository.name,

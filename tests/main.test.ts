@@ -20,6 +20,7 @@ const DEFAULT_HOOK = "issue_comment.created";
 const DEFAULT_ISSUE_ID = "1";
 const DEFAULT_BODY = "Test issue body";
 const ISSUES_EDITED_EVENT_NAME = "issues.edited";
+const BOT_COMMENT_USER = { login: "ubiquity-os[bot]", type: "Bot" };
 
 dotenv.config();
 const octokit = new Octokit();
@@ -368,8 +369,9 @@ describe("Plugin tests", () => {
     const originalDeleteComment = context.octokit.rest.issues.deleteComment;
     const originalCreateComment = context.octokit.rest.issues.createComment;
     context.octokit.paginate = mock(async () => [
-      { id: 1, body: matchmakingBody },
-      { id: 2, body: matchmakingBody },
+      { id: 1, body: matchmakingBody, user: BOT_COMMENT_USER },
+      { id: 2, body: matchmakingBody, user: BOT_COMMENT_USER },
+      { id: 3, body: matchmakingBody, user: { login: "participant", type: "User" } },
     ]) as unknown as typeof context.octokit.paginate;
     let updatedCommentId: number | null = null;
     context.octokit.rest.issues.updateComment = mock(async (params: { comment_id: number }) => {
@@ -400,6 +402,74 @@ describe("Plugin tests", () => {
 
     expect(updatedCommentId).toBe(1);
     expect(deletedCommentIds).toEqual([2]);
+    expect(createCommentMock).not.toHaveBeenCalled();
+  });
+
+  it("When issue matching finds no contributors, it should delete all stale bot matchmaking comments", async () => {
+    const [taskCompleteIssue] = fetchSimilarIssues("task_complete");
+    const { context } = createContextIssues(taskCompleteIssue.issue_body, "task_complete_no_matches", 7, taskCompleteIssue.title);
+    context.eventName = ISSUES_EDITED_EVENT_NAME;
+
+    context.adapters.supabase.issue.createIssue = mock(async () => {
+      createIssue(
+        taskCompleteIssue.issue_body,
+        "task_complete_no_matches",
+        taskCompleteIssue.title,
+        7,
+        { login: "test", id: 1 },
+        "open",
+        null,
+        STRINGS.TEST_REPO,
+        STRINGS.USER_1
+      );
+    });
+    context.adapters.supabase.issue.findSimilarIssuesToMatch = mock().mockResolvedValue([
+      { issue_id: "similar_without_assignee", similarity: 0.98 },
+    ] as unknown as IssueSimilaritySearchResult[]);
+    context.octokit.graphql = mock().mockResolvedValue({
+      node: {
+        title: "Similar Issue: No assignee",
+        url: STRINGS.ISSUE_URL_TEMPLATE,
+        state: "closed",
+        stateReason: "COMPLETED",
+        closed: true,
+        repository: { owner: { login: STRINGS.USER_1 }, name: STRINGS.TEST_REPO },
+        assignees: { nodes: [] },
+      },
+    }) as unknown as typeof context.octokit.graphql;
+
+    const matchmakingBody = ">[!NOTE]\n>The following contributors may be suitable for this task:\n> stale";
+    const originalPaginate = context.octokit.paginate;
+    const originalDeleteComment = context.octokit.rest.issues.deleteComment;
+    const originalCreateComment = context.octokit.rest.issues.createComment;
+    context.octokit.paginate = mock(async () => [
+      { id: 1, body: matchmakingBody, user: BOT_COMMENT_USER },
+      { id: 2, body: matchmakingBody, user: BOT_COMMENT_USER },
+      { id: 3, body: matchmakingBody, user: { login: "participant", type: "User" } },
+    ]) as unknown as typeof context.octokit.paginate;
+    const deletedCommentIds: number[] = [];
+    context.octokit.rest.issues.deleteComment = mock(async (params: { comment_id: number }) => {
+      deletedCommentIds.push(params.comment_id);
+    }) as unknown as typeof octokit.rest.issues.deleteComment;
+    const createCommentMock = mock(async () => {});
+    context.octokit.rest.issues.createComment = createCommentMock as unknown as typeof octokit.rest.issues.createComment;
+
+    let runError: unknown;
+    try {
+      await runPlugin(context);
+    } catch (error) {
+      runError = error;
+    } finally {
+      context.octokit.paginate = originalPaginate;
+      context.octokit.rest.issues.deleteComment = originalDeleteComment;
+      context.octokit.rest.issues.createComment = originalCreateComment;
+    }
+
+    if (runError) {
+      throw runError;
+    }
+
+    expect(deletedCommentIds).toEqual([1, 2]);
     expect(createCommentMock).not.toHaveBeenCalled();
   });
 
